@@ -3,8 +3,10 @@
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import struct
@@ -218,6 +220,35 @@ def capture(desktop, args):
     return {"image": str(image_path), "snapshot": str(snapshot_path), **metadata, **ocr}
 
 
+def move_pointer(desktop, x, y):
+    start = desktop.query("cursorpos")
+    start_x, start_y = int(start.get("x", 0)), int(start.get("y", 0))
+    delta_x, delta_y = x - start_x, y - start_y
+    distance = math.hypot(delta_x, delta_y)
+    if distance < 3:
+        desktop.dispatch(f"return hl.dispatch(hl.dsp.cursor.move({{x={x},y={y}}}))")
+        return [x, y]
+
+    rng = random.Random()
+    steps = max(6, min(36, round(distance / 14) + 6))
+    unit_x, unit_y = delta_x / distance, delta_y / distance
+    normal_x, normal_y = -unit_y, unit_x
+    bend = rng.uniform(-1, 1) * min(distance * 0.06, 18)
+    wobble = rng.uniform(0.5, 1.4)
+    for index in range(1, steps + 1):
+        progress = index / steps
+        eased = progress * progress * (3 - 2 * progress)
+        arc = math.sin(math.pi * progress) * bend
+        decay = (1 - progress) ** 1.5
+        next_x = round(start_x + delta_x * eased + normal_x * arc + rng.uniform(-wobble, wobble) * decay)
+        next_y = round(start_y + delta_y * eased + normal_y * arc + rng.uniform(-wobble, wobble) * decay)
+        desktop.dispatch(f"return hl.dispatch(hl.dsp.cursor.move({{x={next_x},y={next_y}}}))")
+        time.sleep(rng.uniform(0.006, 0.013))
+    desktop.dispatch(f"return hl.dispatch(hl.dsp.cursor.move({{x={x},y={y}}}))")
+    time.sleep(0.04)
+    return [x, y]
+
+
 def point_at(desktop, args):
     snapshot = json.loads(Path(args.snapshot).read_text(encoding="utf-8"))
     expected = snapshot["view"]
@@ -232,8 +263,7 @@ def point_at(desktop, args):
         raise DesktopError("Capture region does not fit the visible window. Capture it again.")
     x = region.x + (2 * args.x + 1) * region.width // (2 * image_width)
     y = region.y + (2 * args.y + 1) * region.height // (2 * image_height)
-    desktop.dispatch(f"return hl.dispatch(hl.dsp.cursor.move({{x={x},y={y}}}))")
-    time.sleep(0.12)
+    move_pointer(desktop, x, y)
     if desktop.view(address, require_focus=True) != expected:
         raise DesktopError("Window changed after moving the pointer. Capture it again.")
     cursor = desktop.query("cursorpos")
@@ -270,9 +300,10 @@ def parse_args():
     capture_args.add_argument("--region", nargs=4, type=int, metavar=("LEFT", "TOP", "WIDTH", "HEIGHT"))
     capture_args.add_argument("--ocr", action="store_true")
 
+    move_args = actions.add_parser("move", help="glide the pointer to a point in a fresh capture")
     click_args = actions.add_parser("click", help="click a point in a fresh capture")
     scroll_args = actions.add_parser("scroll", help="scroll at a point in a fresh capture")
-    for pointer_args in (click_args, scroll_args):
+    for pointer_args in (move_args, click_args, scroll_args):
         pointer_args.add_argument("snapshot")
         pointer_args.add_argument("x", type=int)
         pointer_args.add_argument("y", type=int)
@@ -297,14 +328,22 @@ def main():
         result = focus(desktop, args.window)
     elif args.action == "capture":
         result = capture(desktop, args)
-    elif args.action in ("click", "scroll"):
+    elif args.action in ("move", "click", "scroll"):
         result = point_at(desktop, args)
-        if args.action == "click":
-            button = int(args.button == "right")
-            desktop.input("click", "--next-delay=100", hex(0x40 + button), hex(0x80 + button))
+        if args.action == "move":
+            result["input_sent"] = "move"
         else:
-            desktop.input("mousemove", "--wheel", "--", "0", str(-args.steps))
-        result["input_sent"] = args.action
+            time.sleep(random.uniform(0.04, 0.09))
+            if args.action == "click":
+                button = int(args.button == "right")
+                hold = random.randint(80, 150)
+                desktop.input("click", f"--next-delay={hold}", hex(0x40 + button), hex(0x80 + button))
+            else:
+                notches = -1 if args.steps > 0 else 1
+                for _ in range(abs(args.steps)):
+                    desktop.input("mousemove", "--wheel", "--", "0", str(notches))
+                    time.sleep(random.uniform(0.03, 0.07))
+            result["input_sent"] = args.action
     elif args.action == "key":
         events = key_events(args.chord)
         desktop.view(args.window, require_focus=True)
